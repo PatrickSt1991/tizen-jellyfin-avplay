@@ -1,0 +1,136 @@
+name: TEMP package without signing
+on:
+  push:
+    branches: [ci-unsigned-wgt]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # 1. Checkout this repo
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        
+      # 2. Setup Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          
+      # 3. Clone jellyfin-web
+      - name: Clone jellyfin-web
+        run: |
+          git clone https://github.com/jellyfin/jellyfin-web.git
+          cd jellyfin-web
+          git checkout master
+          
+      # 4. Build jellyfin-web
+      - name: Build jellyfin-web
+        run: |
+          cd jellyfin-web
+          npm ci --no-audit
+          USE_SYSTEM_FONTS=1 npm run build:production
+          
+      # 5. Clone upstream jellyfin-tizen
+      - name: Clone jellyfin-tizen
+        run: |
+          git clone https://github.com/jellyfin/jellyfin-tizen.git
+          cd jellyfin-tizen
+          git checkout master
+          
+      # 6. Copy avplayVideoPlayer.js
+      - name: Add avplayVideoPlayer.js
+        run: |
+          cp extras/avplayVideoPlayer.js jellyfin-tizen/avplayVideoPlayer.js
+          
+      # 7. Patch tizen.js
+      - name: Patch tizen.js
+        run: |
+          cd jellyfin-tizen
+          if [ -f tizen.js ]; then
+            echo 'var plugins = { "AvplayVideoPlayer": "avplayVideoPlayer" };' >> tizen.js
+          fi
+          
+      # 8. Patch tizen.css
+      - name: Patch tizen.css
+        run: |
+          cd jellyfin-tizen
+          if [ ! -f tizen.css ]; then
+            touch tizen.css
+          fi
+          cat >> tizen.css << 'EOF'
+          .avplayVideoPlayer {
+              position: fixed !important;
+              top: 0;
+              left: 0;
+              width: 100%;
+              height: 100%;
+          }
+          .avplayVideoPlayerOnTop {
+              z-index: 1000;
+          }
+          EOF
+          
+      # 9. Patch gulpfile.babel.js
+      - name: Patch gulpfile.babel.js
+        run: |
+          cd jellyfin-tizen
+          if [ -f gulpfile.babel.js ]; then
+            cat >> gulpfile.babel.js << 'EOF'
+          // --- AVPlay injection start ---
+          if (typeof injectTarget !== 'undefined') {
+              // inject avplayVideoPlayer.js
+              const avplayVideoPlayer = document.createElement("script");
+              avplayVideoPlayer.setAttribute("src", "../avplayVideoPlayer.js");
+              avplayVideoPlayer.setAttribute("defer", "");
+              injectTarget.insertBefore(avplayVideoPlayer, apploader);
+              // inject tizen.css
+              const tizenCss = document.createElement("link");
+              tizenCss.setAttribute("rel", "stylesheet");
+              tizenCss.setAttribute("href", "../tizen.css");
+              document.head.appendChild(tizenCss);
+          }
+          // --- AVPlay injection end ---
+          EOF
+          fi
+          
+      # 10. Patch config.xml
+      - name: Patch config.xml
+        run: |
+          cd jellyfin-tizen
+          if [ -f config.xml ]; then
+            sed -i '/<tizen:privilege name="http:\/\/developer.samsung.com\/privilege\/productinfo"\/>/a <tizen:privilege name="http:\/\/tizen.org\/privilege\/download"\/>' config.xml
+          fi
+          
+      # 11. Prepare jellyfin-tizen interface
+      - name: Prepare jellyfin-tizen
+        run: |
+          cd jellyfin-tizen
+          JELLYFIN_WEB_DIR=../jellyfin-web/dist npm ci --no-audit
+          
+      # The package is a plain zip and carries no signature. Apps2Samsung signs a
+      # package on the way to the TV with that set's own certificate, and whoever
+      # installs by hand signs it with their own. The generic Tizen signature this
+      # job used to add was replaced in every one of those cases, and its
+      # certificate authority ended on 2027-01-01.
+      - name: Package WGT
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cd jellyfin-tizen
+          test -f config.xml && test -f www/index.html
+          # Left out: what `tizen build-web` was told to leave out before.
+          zip -r -X -q ../release/Jellyfin-AVPlay.wgt . \
+            -x '.*' -x 'gulpfile.babel.js' -x 'README.md' -x 'node_modules/*' \
+            -x 'package*.json' -x 'yarn.lock'
+          unzip -tq ../release/Jellyfin-AVPlay.wgt
+          ls -lh ../release/
+
+      - name: What is in it
+        run: |
+          unzip -Z1 release/Jellyfin-AVPlay.wgt | grep -v '/$' | wc -l
+          unzip -Z1 release/Jellyfin-AVPlay.wgt | awk -F/ '{print (NF>1?$1"/":$1)}' | sort | uniq -c
+          ! unzip -Z1 release/Jellyfin-AVPlay.wgt | grep -q -E 'signature|node_modules|^\.|package.*json|gulpfile'
